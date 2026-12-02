@@ -1375,6 +1375,79 @@
   }
 
   // ------------------------------------------------------------------
+  // 설치 폴더 관리 — 카드 표시와 상관없이(Gitea 저장소 조회 실패·이름 불일치 등으로 카드가 이상하거나
+  // 관리 행이 없어도) 이 서버의 plugins/metadata 아래 플러그인 폴더를 모두 보여주고 휴지통으로 지운다.
+  // 이력 창(ensureHistoryModal)을 빌려 쓴다. 관리자 전용(백엔드도 거부).
+  // ------------------------------------------------------------------
+  async function openFoldersModal() {
+    const modal = ensureHistoryModal();
+    const titleEl = modal.querySelector("#pb-history-modal-title");
+    const tabsEl = modal.querySelector("#pb-history-tabs");
+    const bodyEl = modal.querySelector("#pb-history-modal-body");
+    titleEl.textContent = T("설치된 플러그인 폴더", "Installed plugin folders");
+    tabsEl.innerHTML = "";
+    tabsEl.hidden = true;
+    modal.classList.add("pb-modal-show");
+    const draw = async () => {
+      historyStatus(bodyEl, T("불러오는 중...", "Loading..."));
+      const result = await callPluginBoardAction(getDbType(), { action: "list_folders" });
+      if (!result || !result.success || !result.message || typeof result.message !== "object") {
+        historyStatus(bodyEl, (result && result.error) || T("폴더 목록을 불러오지 못했습니다.", "Could not load the folder list."), true);
+        return;
+      }
+      const folders = result.message.folders || [];
+      bodyEl.innerHTML = "";
+      bodyEl.appendChild(el("p", "pb-folders-note", T(
+        "이 서버의 plugins/metadata 아래에 실제로 있는 플러그인 폴더입니다. 카드가 이상하게 보이거나 삭제 버튼이 없을 때 여기서 지울 수 있습니다 (플러그인 데이터 폴더도 함께 지움, 되돌릴 수 없음).",
+        "Plugin folders that actually exist under plugins/metadata on this server. Delete here when a card looks wrong or has no delete button (the plugin's data folder is removed too; cannot be undone).")));
+      if (!folders.length) {
+        historyStatus(bodyEl, T("설치된 플러그인 폴더가 없습니다.", "No installed plugin folders."));
+        return;
+      }
+      const list = el("div", "pb-folders-list");
+      folders.forEach((f) => {
+        const row = el("div", "pb-folders-row");
+        const info = el("div", "pb-folders-info");
+        info.appendChild(el("b", "pb-folders-title", f.title || f.id));
+        const sub = [f.id + (f.class_id && f.class_id !== f.id ? ` (id ${f.class_id})` : ""), f.version ? "v" + f.version : "",
+          f.source === "gitea" ? "Gitea" : f.source === "github" ? "GitHub" : T("로컬 (설치 주소 모름)", "Local (install URL unknown)")].filter(Boolean).join(" · ");
+        info.appendChild(el("small", "pb-folders-sub", sub));
+        if (f.url) {
+          const u = el("small", "pb-folders-url", f.url);
+          info.appendChild(u);
+        }
+        const trash = document.createElement("button");
+        trash.type = "button";
+        trash.className = "pb-icon-btn pb-icon-btn-danger";
+        trash.innerHTML = TRASH_ICON;
+        if (f.self) {
+          trash.disabled = true;
+          trash.title = T("플러그인게시판 자신은 지울 수 없습니다.", "The plugin board cannot delete itself.");
+        } else {
+          trash.title = T("삭제", "Delete");
+          trash.addEventListener("click", async () => {
+            if (!window.confirm(T(`'${f.title || f.id}' (${f.id}) 플러그인 폴더를 삭제할까요? 되돌릴 수 없습니다.`, `Delete the '${f.title || f.id}' (${f.id}) plugin folder? This cannot be undone.`))) return;
+            trash.disabled = true;
+            const r = await callPluginBoardAction(getDbType(), { action: "delete", plugin_id: f.id });
+            if (r && r.success) {
+              showToast(r.message || T(`'${f.id}'을(를) 삭제했습니다.`, `Deleted '${f.id}'.`), false);
+              draw();
+              load();
+            } else {
+              showToast((r && r.error) || T("삭제에 실패했습니다.", "Could not delete it."), true);
+              trash.disabled = false;
+            }
+          });
+        }
+        row.append(info, trash);
+        list.appendChild(row);
+      });
+      bodyEl.appendChild(list);
+    };
+    draw();
+  }
+
+  // ------------------------------------------------------------------
   // 관리 행 — 활성화/비활성화 스위치 + 환경설정(gear) + 삭제(trash).
   // 이미 설치된 카드에만 표시된다.
   // ------------------------------------------------------------------
@@ -2105,6 +2178,8 @@
       if (refreshBtn) refreshBtn.hidden = !isAdmin; // 캐시 비우기(=GitHub 재조회)도 관리자 전용
       const historyAllBtn = document.getElementById("pb-history-all-btn");
       if (historyAllBtn) historyAllBtn.hidden = !isAdmin; // 설치 이력도 관리자 전용
+      const foldersBtn = document.getElementById("pb-folders-btn");
+      if (foldersBtn) foldersBtn.hidden = !isAdmin; // 설치 폴더 관리(강제 삭제)도 관리자 전용
       statusEl.hidden = true;
       gridEl.hidden = false;
       buildFiltersAndTally();
@@ -2413,6 +2488,8 @@
   wireResetCacheButton();
   const globalHistoryBtn = document.getElementById("pb-history-all-btn");
   if (globalHistoryBtn) globalHistoryBtn.addEventListener("click", () => openHistoryModal(null));
+  const foldersBtn = document.getElementById("pb-folders-btn");
+  if (foldersBtn) foldersBtn.addEventListener("click", () => openFoldersModal());
   wireGitInstallPanel();
   wireZipInstallPanel();
   load();
