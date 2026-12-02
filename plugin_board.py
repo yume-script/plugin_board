@@ -212,7 +212,29 @@ _DESC_CACHE = {}  # {"owner/repo": (timestamp, {desc, tags, url, default_branch,
 _DESC_CACHE_TTL_SECONDS = 86400  # 24시간 — 설명·토픽은 거의 바뀌지 않으므로 길게 캐시
 
 _VERSION_CACHE = {}  # {"owner/repo": (timestamp, {version_label, remote_version, error})}
-_VERSION_CACHE_TTL_SECONDS = 3600  # 1시간 — 버전은 더 자주 바뀔 수 있으므로 짧게 캐시
+_VERSION_CACHE_TTL_SECONDS = 3600  # 1시간 — 버전은 더 자주 바뀔 수 있으므로 짧게 캐시 (설정 UPDATE_CHECK_MINUTES로 바꿈)
+
+# 업데이트 유무 판단 주기 (설정 > UPDATE_CHECK_MINUTES, 분). 각 플러그인 저장소의 VERSION 파일을 다시 조회하는 간격이며
+# 변경 내용(CHANGELOG) 캐시도 같은 주기를 따른다. 고를 수 있는 값만 받는다 (너무 짧으면 GitHub 호출 한도를 빨리 씀)
+_UPDATE_CHECK_CHOICES = (10, 30, 60, 180, 360, 720, 1440)
+_UPDATE_CHECK_DEFAULT = 60
+
+
+def _update_check_minutes(cfg):
+    try:
+        v = int(str((cfg or {}).get("UPDATE_CHECK_MINUTES") or _UPDATE_CHECK_DEFAULT).strip())
+    except (TypeError, ValueError):
+        return _UPDATE_CHECK_DEFAULT
+    return v if v in _UPDATE_CHECK_CHOICES else _UPDATE_CHECK_DEFAULT
+
+
+def _apply_update_interval(cfg):
+    """설정한 업데이트 판단 주기를 버전·변경 내용 캐시 수명에 적용한다 (목록을 열 때마다 - 설정을 바꾸면 다음 목록부터)."""
+    global _VERSION_CACHE_TTL_SECONDS, _CHANGELOG_CACHE_TTL
+    sec = _update_check_minutes(cfg) * 60
+    _VERSION_CACHE_TTL_SECONDS = sec
+    _CHANGELOG_CACHE_TTL = sec
+    return sec
 _REQUEST_TIMEOUT = 10  # 6초는 서버-GitHub 간 왕복 지연이 큰 환경에서 일시적으로 짧을 수 있어 늘림
 _DOWNLOAD_TIMEOUT = 30
 
@@ -4003,6 +4025,28 @@ class PluginBoardMetadataProvider(BaseMetadataProvider):
             ),
         },
         {
+            "key": "UPDATE_CHECK_MINUTES",
+            "label": "업데이트 확인 주기",
+            "type": "select",
+            "required": False,
+            "default": "60",
+            "options": [
+                {"value": "10", "label": "10분"},
+                {"value": "30", "label": "30분"},
+                {"value": "60", "label": "1시간 (기본)"},
+                {"value": "180", "label": "3시간"},
+                {"value": "360", "label": "6시간"},
+                {"value": "720", "label": "12시간"},
+                {"value": "1440", "label": "24시간"},
+            ],
+            "description": (
+                "각 플러그인 저장소의 VERSION 파일을 다시 조회해 새 버전(업데이트) 유무를 판단하는 간격입니다. "
+                "그 사이에는 마지막 조회 결과를 그대로 씁니다(변경 내용도 같은 주기). 짧게 할수록 새 버전을 빨리 알지만 "
+                "GitHub 호출이 늘어납니다 — 토큰(GITHUB_TOKEN) 없이 쓰면 시간당 60회 한도라 플러그인이 많으면 30분 이상을 권합니다. "
+                "'목록 새로고침'은 이 주기와 상관없이 바로 다시 조회합니다."
+            ),
+        },
+        {
             "key": "AUTO_UPDATE_ENABLED",
             "label": "사용 중인 플러그인 자동 업데이트",
             "type": "checkbox",
@@ -4428,6 +4472,7 @@ class PluginBoardMetadataProvider(BaseMetadataProvider):
         token = cfg.get("GITHUB_TOKEN") or None
         gitea_tokens = _parse_gitea_tokens_cfg(cfg.get("GITEA_TOKENS"))
         auto_update_enabled = bool(cfg.get("AUTO_UPDATE_ENABLED"))
+        _apply_update_interval(cfg)   # 업데이트 유무 판단 주기 (설정 UPDATE_CHECK_MINUTES)
         is_admin = _is_admin_session()
         _load_shared_cache(self)  # 다른 워커가 채운 캐시를 먼저 병합(Redis 미구성 시 무동작)
 
