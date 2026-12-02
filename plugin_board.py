@@ -1850,7 +1850,8 @@ def _build_gitea_discovered_item(host, repo_json, remote_version, is_enabled_fn,
     key = owner_login + "/" + repo_name
     # [PATCH-4] 저장소 이름과 설치 폴더명이 다를 수 있다(하이픈↔언더스코어, 클래스 id
     # 기준 폴더 등). 실제 설치 폴더를 찾아 그 폴더를 카드 id로 쓴다.
-    folder = _resolve_installed_folder(repo_name)
+    # 이름으로 못 찾으면 이 서버의 설치 기록(github.txt)에 이 Gitea 저장소로 설치한 폴더가 있는지 본다
+    folder = _resolve_installed_folder(repo_name) or _registry_folder_for(host, owner_login, repo_name)
     if folder and folder in excluded_ids:
         return None
     installed = folder is not None
@@ -1930,7 +1931,7 @@ def _build_discovered_item(repo_json, version_info, is_enabled_fn, excluded_ids)
     key = owner_login + "/" + repo_name
     # [PATCH-4] 저장소 이름과 설치 폴더명이 다를 수 있다(하이픈↔언더스코어, 클래스 id
     # 기준 폴더 등). 실제 설치 폴더를 찾아 그 폴더를 카드 id로 쓴다.
-    folder = _resolve_installed_folder(repo_name)
+    folder = _resolve_installed_folder(repo_name) or _registry_folder_for("github.com", owner_login, repo_name)
     if folder and folder in excluded_ids:
         return None
     installed = folder is not None
@@ -2070,7 +2071,7 @@ def _fetch_gitea_repo_entry(host, owner, repo, is_enabled_fn, gitea_cfg, scheme=
     key = owner + "/" + repo
     plugin_type = TYPE_OVERRIDES.get(key, "other")
     if not plugin_id_override:
-        local_id = _resolve_installed_folder(repo) or repo
+        local_id = _resolve_installed_folder(repo) or _registry_folder_for(host, owner, repo) or repo
     installed = _is_installed(local_id)
     installed_version = _local_version(local_id) if installed else None
     has_config = False
@@ -3626,6 +3627,55 @@ def _registry_url_for(folder):
     return next((u for pid, u in _load_github_registry_entries() if pid == folder), None)
 
 
+def _registry_folder_for(host, owner, repo):
+    """github.txt에 이 저장소(호스트·owner·이름)로 설치해 둔 폴더가 있으면 그 폴더 (없거나 지워졌으면 None).
+    저장소 이름과 설치 폴더(클래스 id 기준 등)가 전혀 달라도 토픽 발견 카드를 '설치됨'으로 이어 주려고 쓴다
+    - 예전에는 이름이 다르면 Gitea 카드가 미설치로 보이고 관리 행(삭제)이 없었다."""
+    want = ((host or "").lower(), (owner or "").lower(), (repo or "").lower())
+    for pid, url in _load_github_registry_entries():
+        h, o, r = _parse_repo_url(url)
+        if (h or "").lower() == want[0] and (o or "").lower() == want[1] and (r or "").lower() == want[2] \
+                and _PLUGIN_ID_RE.match(pid or "") and _is_installed(pid):
+            return pid
+    return None
+
+
+def _list_installed_folders():
+    """설치 폴더 관리(강제 삭제)용: plugins/metadata 아래의 모든 플러그인 폴더 [{id, class_id, title, version, url, source}].
+    카드 표시와 상관없이(원격 조회 실패·이름 불일치·중복 정리로 카드가 안 보이거나 관리 행이 없어도) 지울 수 있게."""
+    base_dir = _plugins_metadata_dir()
+    try:
+        entries = sorted(os.listdir(base_dir))
+    except Exception:
+        return []
+    reg = dict(_load_github_registry_entries())
+    out = []
+    for entry in entries:
+        full = os.path.join(base_dir, entry)
+        if not os.path.isdir(full) or entry.startswith((".", "__")) or entry in _EXCLUDED_DIR_NAMES:
+            continue
+        if not _PLUGIN_ID_RE.match(entry):
+            continue
+        attrs = {}
+        try:
+            attrs = _read_local_class_attrs(entry) or {}
+        except Exception:
+            attrs = {}
+        url = reg.get(entry)
+        clean = _extract_url_credentials(url)[0] if url else ""
+        host = (_parse_repo_url(clean)[0] or "") if clean else ""
+        out.append({
+            "id": entry,
+            "class_id": attrs.get("id") if isinstance(attrs.get("id"), str) else "",
+            "title": attrs.get("name") if isinstance(attrs.get("name"), str) else entry,
+            "version": _local_version(entry),
+            "url": clean,
+            "source": ("" if not clean else "github" if _is_github_host(host) else "gitea"),
+            "self": entry == "plugin_board",
+        })
+    return out
+
+
 def _same_repo_owner(url_a, url_b):
     """두 저장소 주소가 같은 호스트·owner를 가리키는지. 판단할 수 없으면 True(막지 않음)."""
     ha, oa, _ra = _parse_repo_url(url_a)
@@ -4318,6 +4368,9 @@ class PluginBoardMetadataProvider(BaseMetadataProvider):
                                 _class_id_for_folder(plugin_id) if _is_installed(plugin_id) else None,
                                 from_version=_local_version(plugin_id))
             return ok, msg
+
+        if action == "list_folders":   # 설치 폴더 관리 (카드와 상관없이 지우기)
+            return True, {"folders": _list_installed_folders()}
 
         if action == "delete":
             if not plugin_id:
