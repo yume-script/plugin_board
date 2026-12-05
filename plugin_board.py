@@ -12,7 +12,8 @@ plugin_board — BookOasis 카테고리 탭 플러그인
 수행할 수 있다. 설치 방식은 madnite1/plugin_manager가 쓰는 것과 동일한 "git 바이너리
 없이 GitHub codeload(zip) 소스를 받는다"는 원리만 가져왔을 뿐, 파일 선별 방식은 다르다.
 [PATCH-2] update_manifest.files 화이트리스트로 파일을 골라내지 않으며, 압축 해제된
-소스 전체로 plugins/metadata/{repo}/ 폴더를 통째로 교체하는 "전체 재다운로드" 방식이다.
+소스 전체를 받아 plugins/metadata/{repo}/ 와 비교한 뒤 바뀐 파일만 반영한다 (2.57.0 부터,
+그 전에는 폴더를 통째로 교체했다 - _install_dir_atomically).
 AST 추출은 (a) 이미 설치된 플러그인의 name/is_searchable/category_tab 등 표시용
 메타데이터를 읽는 _read_local_class_attrs()와, (b) 설치 대상 소스가 실제 BookOasis
 플러그인 구조를 갖췄는지 정적 검증하는 _validate_plugin_source()에서만 코드 실행 없이
@@ -248,7 +249,7 @@ _DOWNLOAD_TIMEOUT = 30
 # ----------------------------------------------------------------------
 # [PATCH-4] 캐시 파일을 플러그인 폴더(plugins/metadata/plugin_board/) 밖의
 # plugins/data/plugin_board/cache.json으로 옮겼다. 플러그인 폴더는 자기 업데이트 때
-# 통째로 교체되므로, 그 안에 두면 업데이트할 때마다 캐시가 날아갔다.
+# 통째로 교체됐으므로(2.57.0 부터는 바뀐 파일만), 그 안에 두면 업데이트할 때마다 캐시가 날아갔다.
 _PLUGIN_SELF_DIR = os.path.dirname(os.path.abspath(__file__))
 _PLUGIN_DATA_DIR = os.path.join(
     os.path.dirname(os.path.dirname(os.path.dirname(_PLUGIN_SELF_DIR))), "data", "plugin_board"
@@ -3758,42 +3759,122 @@ def _staging_dir():
     return os.path.join(_plugins_root_dir(), "data", "plugin_board", "_staging")
 
 
+def _changed_files(old_dir, new_dir):
+    """업데이트에 쓸 전체 목록 (요약용 _diff_summary 와 달리 개수 제한 없음).
+    libs/·__pycache__·.git 은 _walk_plugin_files 가 빼므로 건드리지 않는다.
+    반환: (추가, 수정, 삭제) - 상대 경로 목록"""
+    old = _walk_plugin_files(old_dir)
+    new = _walk_plugin_files(new_dir)
+    added = sorted(set(new) - set(old))
+    removed = sorted(set(old) - set(new))
+    modified = []
+    for rel in sorted(set(old) & set(new)):
+        a, b = old[rel], new[rel]
+        if os.path.getsize(a) != os.path.getsize(b) or _file_digest(a) != _file_digest(b):
+            modified.append(rel)
+    return added, modified, removed
+
+
+def _prune_empty_dirs(root, rels):
+    """파일을 지운 뒤 비게 된 하위 폴더를 지운다 (root 자체는 남김)"""
+    dirs = set()
+    for rel in rels:
+        d = os.path.dirname(rel)
+        while d:
+            dirs.add(d)
+            d = os.path.dirname(d)
+    for d in sorted(dirs, key=lambda x: x.count("/"), reverse=True):
+        path = os.path.join(root, *d.split("/"))
+        try:
+            if os.path.isdir(path) and not os.listdir(path):
+                os.rmdir(path)
+        except OSError:
+            pass
+
+
+def _copy_file_atomic(src, dst):
+    os.makedirs(os.path.dirname(dst), exist_ok=True)
+    tmp = "%s.pbtmp%d" % (dst, os.getpid())
+    shutil.copy2(src, tmp)
+    os.replace(tmp, dst)
+
+
+def _apply_changed_files(staged, target, backup):
+    """바뀐 파일만 target 에 반영한다 (폴더를 통째로 지우고 다시 넣지 않는다).
+    수정·삭제할 파일은 먼저 backup 에 복사해 두고, 실패하면 되돌릴 수 있게
+    되돌리기 함수를 돌려준다. 반환: (추가, 수정, 삭제, 되돌리기)"""
+    added, modified, removed = _changed_files(target, staged)
+    for rel in modified + removed:
+        dst = os.path.join(backup, *rel.split("/"))
+        os.makedirs(os.path.dirname(dst), exist_ok=True)
+        shutil.copy2(os.path.join(target, *rel.split("/")), dst)
+    done_added = []
+
+    def rollback():
+        for rel in done_added:
+            try:
+                os.remove(os.path.join(target, *rel.split("/")))
+            except OSError:
+                pass
+        for rel in modified + removed:
+            src = os.path.join(backup, *rel.split("/"))
+            if os.path.exists(src):
+                _copy_file_atomic(src, os.path.join(target, *rel.split("/")))
+        _prune_empty_dirs(target, done_added)
+
+    try:
+        for rel in added + modified:
+            dst = os.path.join(target, *rel.split("/"))
+            if rel in added:
+                done_added.append(rel)
+            _copy_file_atomic(os.path.join(staged, *rel.split("/")), dst)
+        for rel in removed:
+            try:
+                os.remove(os.path.join(target, *rel.split("/")))
+            except FileNotFoundError:
+                pass
+        _prune_empty_dirs(target, removed)
+    except Exception:
+        rollback()
+        raise
+    return added, modified, removed, rollback
+
+
 def _install_dir_atomically(src_root, folder, class_id, db_type, is_new, ignore=None, origin=None):
-    """검증을 통과한 소스로 plugins/metadata/{folder}를 교체한다.
-    스테이징에 먼저 복사 → 기존 폴더를 백업으로 이동 → 새 폴더를 이동 → (신규면)
-    활성화 → hot reload → 로드 검증. 로드 검증이 명확히 실패하면 새 폴더를 지우고
-    백업을 되돌린다. 스테이징은 plugins/data 아래(= plugins/metadata와 같은 볼륨일
-    가능성이 높은 위치)에 둬서 이동이 가급적 rename으로 끝나게 한다.
+    """검증을 통과한 소스로 plugins/metadata/{folder}를 설치·업데이트한다.
+    - 신규 설치: 스테이징에 복사 → 폴더를 옮겨 넣기 → 활성화 → hot reload → 로드 검증.
+    - 업데이트: 폴더를 통째로 지우고 다시 넣지 않고, 기존 폴더와 비교해 **바뀐 파일만**
+      덮어쓰고(추가·수정) 저장소에서 빠진 파일만 지운다. 바꾸기 전 파일은 백업해 두었다가
+      로드 검증이 명확히 실패하면 그 파일들만 되돌린다. libs/(requirements 설치분)·__pycache__
+      처럼 비교 대상이 아닌 것은 그대로 남는다.
+    스테이징은 plugins/data 아래(= plugins/metadata와 같은 볼륨일 가능성이 높은 위치)에 둔다.
     반환: (성공 여부, 추가 안내 문구 또는 실패 사유)"""
     target = _safe_join(_plugins_metadata_dir(), folder)
     os.makedirs(_staging_dir(), exist_ok=True)
     work = tempfile.mkdtemp(prefix="swap_", dir=_staging_dir())
     staged = os.path.join(work, "new")
     backup = os.path.join(work, "backup")
-    had_backup = False
+    update_in_place = os.path.isdir(target)
+    rollback = None
     action = "install" if is_new else "update"
     try:
         shutil.copytree(src_root, staged, ignore=ignore)
-        from_version = _local_version(folder) if os.path.isdir(target) else None
+        from_version = _local_version(folder) if update_in_place else None
         to_version = _version_in_dir(staged)
         # [PATCH-5] 교체 직전에 기존 폴더와 새 소스를 비교해 변경 파일을 요약한다
         files = None
         try:
-            if os.path.isdir(target):
+            if update_in_place:
                 files = _diff_summary(target, staged)
             else:
                 files = {"counts": {"added": len(_walk_plugin_files(staged)), "removed": 0, "modified": 0}}
         except Exception:
             files = None
-        if os.path.isdir(target):
-            shutil.move(target, backup)
-            had_backup = True
-        try:
+        if update_in_place:
+            os.makedirs(backup, exist_ok=True)
+            added, modified, removed, rollback = _apply_changed_files(staged, target, backup)
+        else:
             shutil.move(staged, target)
-        except Exception:
-            if had_backup and not os.path.exists(target):
-                shutil.move(backup, target)
-            raise
 
         if is_new:
             _toggle_plugin_enabled(folder, "1", db_type, reload=False)
@@ -3801,22 +3882,26 @@ def _install_dir_atomically(src_root, folder, class_id, db_type, is_new, ignore=
         loaded = _verify_plugin_loaded(class_id)
 
         if reloaded and loaded is False:
-            shutil.rmtree(target, ignore_errors=True)
-            if had_backup:
-                shutil.move(backup, target)
+            if rollback:
+                rollback()
+            else:
+                shutil.rmtree(target, ignore_errors=True)
             _try_hot_reload(class_id, folder)
             fail_msg = (
                 _T("'%s'(id=%s) 플러그인이 교체 후 로드되지 않아 %s. 서버 로그에서 "
                 "로드 오류를 확인해주세요.", "'%s' (id=%s) did not load after replacing, so %s. Check the server log for the load error.") % (
-                    folder, class_id, _T("이전 버전으로 되돌렸습니다", "it was rolled back to the previous version") if had_backup else _T("설치를 취소했습니다", "the install was cancelled")
+                    folder, class_id, _T("이전 버전으로 되돌렸습니다", "it was rolled back to the previous version") if rollback else _T("설치를 취소했습니다", "the install was cancelled")
                 )
             )
             _record_history(action, folder, class_id, result="rolled_back", from_version=from_version,
                             to_version=to_version, origin=origin, message=fail_msg, files=files)
             return False, fail_msg
         note = ""
+        if update_in_place:
+            note = _T(" (바뀐 파일만 반영: 추가 %d, 수정 %d, 삭제 %d)", " (changed files only: %d added, %d modified, %d removed)") % (
+                len(added), len(modified), len(removed))
         if not reloaded or loaded is None:
-            note = _T(" (코어의 즉시 반영 여부를 확인할 수 없어 서버 재시작 후 적용될 수 있습니다)", " (whether the core applied it right away cannot be confirmed, so it may take effect after a server restart)")
+            note += _T(" (코어의 즉시 반영 여부를 확인할 수 없어 서버 재시작 후 적용될 수 있습니다)", " (whether the core applied it right away cannot be confirmed, so it may take effect after a server restart)")
         _record_history(action, folder, class_id, result="success", from_version=from_version,
                         to_version=to_version, origin=origin, message=note.strip(" ()") or None, files=files)
         return True, note
@@ -3873,7 +3958,7 @@ def _install_from_source_dir(src_root, repo_hint, existing_folder, source_url, d
 
 
 def _install_or_update(owner, repo, token=None, db_type="general", existing_folder=None):
-    """저장소 zip을 받아 검증 후 설치 폴더를 통째로 교체한다(전체 재다운로드 방식).
+    """저장소 zip을 받아 검증 후 설치 폴더에 반영한다(업데이트는 바뀐 파일만).
     [PATCH-3] 정적 검증 통과가 필수, [PATCH-4] 폴더 결정·id 충돌 감지·원자적 교체는
     _install_from_source_dir에 위임한다. 반환: (성공 여부, 메시지, 설치 폴더명)"""
     _validate_plugin_id(repo)
@@ -3923,7 +4008,7 @@ def _install_or_update(owner, repo, token=None, db_type="general", existing_fold
 def _install_or_update_gitea(host, owner, repo, gitea_cfg, scheme="https", db_type="general",
                              existing_folder=None):
     """Gitea 저장소를 설치/업데이트한다. GitHub용 _install_or_update와 동일한
-    전체 재다운로드 방식이며 다운로드/조회 경로만 Gitea API를 쓴다.
+    방식이며 다운로드/조회 경로만 Gitea API를 쓴다.
     반환: (성공 여부, 메시지, 설치 폴더명)"""
     _validate_plugin_id(repo)
 
@@ -4106,7 +4191,7 @@ class PluginBoardMetadataProvider(BaseMetadataProvider):
                 "체크하면, 활성화(사용 중)된 플러그인에 새 버전이 있을 때 이 화면을 열 때마다 "
                 "자동으로 업데이트를 시도합니다(plugin_board 자기 자신도 대상에 포함됩니다). "
                 "기본값은 꺼짐이며, 체크 전까지는 지금처럼 `업데이트` 버튼을 직접 눌러야만 "
-                "갱신됩니다. 자동 업데이트도 §5의 전체 재다운로드 방식(검증 후 폴더 교체)을 "
+                "갱신됩니다. 자동 업데이트도 §5의 방식(검증 후 바뀐 파일만 반영)을 "
                 "그대로 사용합니다."
             ),
         },
